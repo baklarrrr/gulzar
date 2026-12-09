@@ -1,0 +1,118 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  syntax-and-assets:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Setup Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '22'
+
+      - name: Check JavaScript syntax
+        run: |
+          node --check app.js
+          node --check sw.js
+          node --check content.js
+
+      - name: Verify JSON manifests and referenced local assets
+        run: |
+          node - <<'JS'
+          const fs = require('fs');
+          const vm = require('vm');
+
+          const missing = [];
+          const checked = new Set();
+          function checkFile(rel, source) {
+            const clean = rel.replace(/^\.\//, '');
+            if (!clean || clean === '.') return;
+            checked.add(clean);
+            if (!fs.existsSync(clean)) missing.push(`${source}: ${clean}`);
+          }
+
+          // Validate manifests
+          const manifest = JSON.parse(fs.readFileSync('manifest.webmanifest', 'utf8'));
+          for (const icon of manifest.icons || []) checkFile(icon.src, 'manifest.webmanifest');
+          JSON.parse(fs.readFileSync('.well-known/meta-wearables-manifest.json', 'utf8'));
+
+          // Validate all image names referenced in content.js
+          const contentSrc = fs.readFileSync('content.js', 'utf8');
+          const topConsts = [...contentSrc.matchAll(/^const\s+([A-Z0-9_]+)\s*=/gm)].map((m) => m[1]);
+          const ctx = {};
+          vm.runInNewContext(`${contentSrc}\nthis.__exports = { ${topConsts.join(', ')} };`, ctx);
+
+          const imgs = new Set();
+          function collect(v) {
+            if (!v || typeof v !== 'object') return;
+            if (Array.isArray(v)) {
+              v.forEach(collect);
+              return;
+            }
+            if (typeof v.img === 'string') imgs.add(v.img);
+            if (typeof v.pic === 'string') imgs.add(v.pic);
+            if (Array.isArray(v.imgs)) v.imgs.forEach((x) => typeof x === 'string' && imgs.add(x));
+            if (Array.isArray(v.pics)) v.pics.forEach((x) => typeof x === 'string' && imgs.add(x));
+            for (const k of Object.keys(v)) collect(v[k]);
+          }
+          collect(ctx.__exports);
+          for (const v of Object.values(ctx.__exports.TILE_IMG || {})) {
+            if (typeof v === 'string') imgs.add(v);
+          }
+          for (const v of ctx.__exports.DAY_STAGES || []) {
+            if (typeof v === 'string') imgs.add(v);
+          }
+          for (const name of imgs) checkFile(`img/${name}.webp`, 'content.js');
+
+          // Validate literal IMG('...') references in app.js
+          const appSrc = fs.readFileSync('app.js', 'utf8');
+          for (const m of appSrc.matchAll(/IMG\(['"]([a-z0-9_-]+)['"]\)/g)) {
+            checkFile(`img/${m[1]}.webp`, 'app.js');
+          }
+
+          // Validate SHELL precache list in sw.js
+          const swSrc = fs.readFileSync('sw.js', 'utf8');
+          const shellMatch = swSrc.match(/const\s+SHELL\s*=\s*(\[[\s\S]*?\]);/);
+          if (!shellMatch) throw new Error('SHELL array not found in sw.js');
+          for (const entry of vm.runInNewContext(shellMatch[1])) {
+            checkFile(entry === './' ? 'index.html' : entry, 'sw.js');
+          }
+
+          // Validate local HTML href/src references
+          for (const htmlFile of ['index.html', 'draw.html', 'install.html']) {
+            const html = fs.readFileSync(htmlFile, 'utf8');
+            for (const m of html.matchAll(/(?:href|src)=["']([^"'#?:]+)["']/g)) {
+              const ref = m[1];
+              if (ref.startsWith('http') || ref.startsWith('data:') || ref.startsWith('mailto:') || ref === './') continue;
+              checkFile(ref, htmlFile);
+            }
+          }
+
+          // Validate local CSS url(...) references
+          const css = fs.readFileSync('style.css', 'utf8');
+          for (const m of css.matchAll(/url\((['"]?)([^)'"]+)\1\)/g)) {
+            const ref = m[2];
+            if (ref.startsWith('http') || ref.startsWith('data:')) continue;
+            checkFile(ref, 'style.css');
+          }
+
+          console.log(`Verified ${checked.size} unique local assets.`);
+          if (missing.length > 0) {
+            console.error('Missing referenced local assets:\n' + missing.join('\n'));
+            process.exit(1);
+          }
+          JS
